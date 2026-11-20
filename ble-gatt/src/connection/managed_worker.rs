@@ -655,6 +655,7 @@ impl Worker {
                         "discover: {} from its fast advertisement; one read completes it",
                         radio.address.0
                     );
+                    self.supersede_completions(tracked, key.tag, &radio.address);
                     let read_at = self.metadata_cache.retry_at(key, now);
                     tracked.insert(
                         radio.address.clone(),
@@ -754,6 +755,35 @@ impl Worker {
         }
     }
 
+    /// The endpoint `tag` was heard at the new address `address`: an Android
+    /// phone took a new address when it changed its advertisement (on
+    /// hardware, when it entered add mode). Stop the completion reads of its
+    /// other addresses. A read of the address it left waited 5-6 s for a
+    /// connection that could not come, and held up the read of the new one
+    /// (Windows makes one connection at a time), so the PC listed the phone
+    /// 10-12 s after the start.
+    fn supersede_completions(
+        &mut self,
+        tracked: &mut HashMap<PeerAddress, TrackedPeer>,
+        tag: [u8; 4],
+        address: &PeerAddress,
+    ) {
+        for (old, entry) in tracked.iter_mut() {
+            if old == address || entry.pending_completion_tag() != Some(tag) {
+                continue;
+            }
+            entry.supersede();
+            if let Some(read) = self.completion_reads.remove(old) {
+                read.cancel();
+            }
+            log::debug!(
+                "discover: {} left for {}; its completion read stops",
+                old.0,
+                address.0
+            );
+        }
+    }
+
     /// Remember the record a publisher advertises for `endpoint`. Bounded
     /// like the cache: a crowd of endpoints starts the maps over.
     fn remember_published(&mut self, endpoint: EndpointId, key: MetadataKey) {
@@ -814,6 +844,9 @@ impl Worker {
         let current = tracked.is_some();
         let entry = tracked.and_then(|tracked| tracked.get_mut(address));
         let key = entry.as_ref().and_then(|entry| entry.key());
+        // The peer left this address (`supersede_completions`): its stopped
+        // read is not a failure of the key, and the new address reports.
+        let superseded = entry.as_ref().is_some_and(|entry| entry.is_superseded());
         // A record names its endpoint (a tag, or the whole endpoint): a read
         // answering for another one is a failure, not a value to remember.
         let result = result.and_then(|(endpoint, peer, hash)| match key {
@@ -838,7 +871,7 @@ impl Worker {
                 self.metadata_cache.succeeded(read, value, now);
             }
             Err(error) => {
-                if let Some(key) = key {
+                if let Some(key) = key.filter(|_| !superseded) {
                     let wait = self.metadata_cache.failed(key, now);
                     log::debug!(
                         "discover: reading {} failed ({error}), next try in {wait:?}",
@@ -852,6 +885,9 @@ impl Worker {
             // the read as before. A read of an earlier scan reports nothing.
             return current.then(|| result.map(|(endpoint, peer, _)| (endpoint, peer)));
         };
+        if superseded {
+            return None;
+        }
         let retry_at = key.map(|key| self.metadata_cache.retry_at(key, now));
         let report = entry.managed_result(result.as_ref().ok().map(|(_, peer, _)| peer), retry_at);
         if result.is_ok() && entry.is_unnamed() {

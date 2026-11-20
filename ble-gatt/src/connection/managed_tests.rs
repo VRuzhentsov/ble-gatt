@@ -2013,8 +2013,8 @@ async fn pending_metadata_probe_reserves_its_address_against_owned_dials() {
     driver.stall_connect(&address, Duration::from_secs(30));
     let owner = PeerLink::with_driver(driver, PeerLinkConfig::new(config()));
     let discovery = owner.discover().await.unwrap();
-    // A peer without a radio record is read after the scan-response grace.
-    tokio::time::sleep(crate::advertisement::SCAN_RESPONSE_GRACE + Duration::from_millis(100))
+    // A peer without a radio record is read after `NO_RECORD_FIRST_READ`.
+    tokio::time::sleep(crate::advertisement::NO_RECORD_FIRST_READ + Duration::from_millis(100))
         .await;
     let result = tokio::time::timeout(Duration::from_millis(300), owner.request(&address)).await;
     drop(discovery);
@@ -2671,15 +2671,18 @@ async fn a_peer_without_a_record_is_read_once_then_reported_from_that_read() {
     for scan in 1..=2 {
         let started = tokio::time::Instant::now();
         let mut discovery = reader.discover().await.unwrap();
-        let (endpoint, peer) = next_item(&mut discovery, Duration::from_secs(3))
-            .await
-            .unwrap()
-            .unwrap();
+        let (endpoint, peer) = next_item(
+            &mut discovery,
+            crate::advertisement::NO_RECORD_FIRST_READ + Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         if scan == 1 {
-            assert!(started.elapsed() >= crate::advertisement::SCAN_RESPONSE_GRACE);
+            assert!(started.elapsed() >= crate::advertisement::NO_RECORD_FIRST_READ);
         } else {
             assert!(
-                started.elapsed() < crate::advertisement::SCAN_RESPONSE_GRACE,
+                started.elapsed() < crate::advertisement::NO_RECORD_FIRST_READ,
                 "the address is known: reported from the last read"
             );
         }
@@ -2892,10 +2895,13 @@ async fn a_publisher_at_its_own_address_joins_the_provider_read_once() {
     let mut discovery = reader.discover().await.unwrap();
     // Before any read the publisher's address is not reported: it is not connectable.
     input.send(Ok(publisher.clone())).await.unwrap();
-    let (endpoint, read) = next_item(&mut discovery, Duration::from_secs(2))
-        .await
-        .unwrap()
-        .unwrap();
+    let (endpoint, read) = next_item(
+        &mut discovery,
+        crate::advertisement::NO_RECORD_FIRST_READ + Duration::from_secs(2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(endpoint, advertiser.endpoint_id());
     assert_eq!(read.address, provider);
     assert_eq!(read.name.as_deref(), Some("Desk"));

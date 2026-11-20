@@ -61,6 +61,22 @@ const GATT_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often GATT discovery checks that its link is still up.
 const LINK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Runs its closure when dropped, unless it was taken out first. Cancels a
+/// service discovery that is dropped before it finished: dropping the future
+/// of a WinRT operation does not cancel the operation (windows-future's
+/// `AsyncFuture` has no `Drop`), so the discovery of a read stopped by its
+/// caller (a deadline, or a phone that left that address) went on
+/// connecting to the device, and Windows makes one connection at a time.
+struct OnDrop<F: FnMut()>(Option<F>);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(mut run) = self.0.take() {
+            run();
+        }
+    }
+}
+
 /// Own each acquired object before another await can cancel construction.
 #[derive(Default)]
 struct AcquiringLink {
@@ -179,24 +195,35 @@ impl OpenedLink {
         device: &BluetoothLEDevice,
         mode: BluetoothCacheMode,
     ) -> windows::core::Result<GattDeviceServicesResult> {
-        device.GetGattServicesWithCacheModeAsync(mode)?.await
+        let operation = device.GetGattServicesWithCacheModeAsync(mode)?;
+        let pending = operation.clone();
+        let mut cancel = OnDrop(Some(move || {
+            let _ = pending.Cancel();
+        }));
+        let result = operation.await;
+        cancel.0 = None;
+        result
     }
 
     async fn discover_services(
         device: &BluetoothLEDevice,
     ) -> std::result::Result<Vec<GattDeviceService>, String> {
-        let uncached = tokio::time::timeout(
-            GATT_CACHE_TIMEOUT,
-            Self::services_with_cache_mode(device, BluetoothCacheMode::Uncached),
-        )
-        .await;
-        let result = match uncached {
-            Ok(result) => result,
-            Err(_) => {
+        let mut uncached = std::pin::pin!(Self::services_with_cache_mode(
+            device,
+            BluetoothCacheMode::Uncached
+        ));
+        let result = tokio::select! {
+            result = &mut uncached => result,
+            () = tokio::time::sleep(GATT_CACHE_TIMEOUT) => {
                 log::warn!(
                     "connect: uncached service discovery timed out, using the Windows cache"
                 );
-                Self::services_with_cache_mode(device, BluetoothCacheMode::Cached).await
+                // The uncached discovery goes on; the first answer is used, and
+                // the other request is cancelled with its future.
+                tokio::select! {
+                    result = &mut uncached => result,
+                    result = Self::services_with_cache_mode(device, BluetoothCacheMode::Cached) => result,
+                }
             }
         }
         .map_err(|err| format!("GetGattServicesAsync: {err}"))?;

@@ -105,7 +105,12 @@ automatically.
   10 s: on hardware a PC read of a phone that was reading the PC at the same time
   lost its link ("Instant Passed") and waited out every timeout; a retry after the
   1 s backoff runs on a fresh link. The Windows driver also ends GATT discovery as
-  soon as the link it opened drops.
+  soon as the link it opened drops, and cancels the WinRT discovery of a read that
+  stops (dropping its future does not). A first sighting of the endpoint at a new
+  address stops the completion reads of its other addresses: an Android phone
+  takes a new address when it changes its advertisement (on entering add mode),
+  and on hardware the PC's read of the address the phone had left waited 5-6 s
+  and held up the read of the new one.
 - *Fast advertisement without the service UUID* (a Windows publisher, at an
   address of its own, not connectable): never reported at that address. Once a
   read of a connectable address found the same endpoint, the record is reported
@@ -116,8 +121,14 @@ automatically.
   fresh sighting (BlueZ re-reports cached devices without a signal strength).
   Otherwise one read; later reads only when the hash changes.
 - *No record* (a Windows or Linux peer, an old peer, a foreign version): a read
-  after a 300 ms grace for the scan response (Windows reports it apart from the
-  advertisement). Once a read found the endpoint at that address, each fresh
+  4 s after the first sighting (`NO_RECORD_FIRST_READ`). It covers the scan
+  response (Windows reports it apart from the advertisement; 300 ms was enough),
+  and lets the peer read first: a PC without a record scans for the phone too,
+  and while the phone's read held its link to the PC (Android keeps it 4 s after
+  the read), the PC did not hear the phone's new advertisement or could not
+  connect to it, and listed the phone after 10-12 s instead of 3-6 s. A change of
+  the radio fields before that first read keeps its time. Once a read found the
+  endpoint at that address, each fresh
   sighting reports that value, and the next read waits 30 s
   (`KNOWN_PEER_REFRESH`) or a change of the radio fields. A phone read a PC
   without a record every 10 s, holding a link to it about half of the time, and

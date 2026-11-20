@@ -423,16 +423,24 @@ impl AdvertisementScan {
     }
 }
 
-/// How long a managed scanner waits before it reads a peer whose radio
-/// advertisement carried no record. Active scanning delivers the
-/// advertisement and its scan response as separate results, and the record
-/// can be in the scan response (the Android placement, ADR-0012 §2): a read
-/// started on the first result would connect for nothing. On Windows the fast
-/// record arrived within 0.1 s of the scan start; the grace also covers one
-/// lost scan request (an Android advertiser sends again after about 250 ms),
-/// and delays the read of a peer that has no record (a Windows or Linux peer)
-/// by no more than that.
-pub(crate) const SCAN_RESPONSE_GRACE: Duration = Duration::from_millis(300);
+/// How long a managed scanner waits before its first read of a peer whose
+/// radio advertisement carried no record.
+///
+/// - Active scanning delivers the advertisement and its scan response as
+///   separate results, and the record can be in the scan response (the
+///   Android placement, ADR-0012 §2): a read started on the first result
+///   would connect for nothing. On Windows the fast record arrived within
+///   0.1 s of the scan start, and an Android advertiser sends again after
+///   about 250 ms when a scan request is lost. This alone took 300 ms.
+/// - A peer that has no record (a Windows PC while it scans) scans for this
+///   device too, and a read from here holds a link to it that Android keeps
+///   idle for 4 s more. While that link was up, the PC did not hear the
+///   phone's new advertisement or could not connect to it, and listed the
+///   phone 10-12 s after the start instead of 3-6 s. Waiting lets the peer's
+///   own read go first; both links then run side by side. The PC's link to
+///   the phone came 1-3 s after it heard the phone; at 2 s the phone's link
+///   still came first in 2 of 10 runs.
+pub(crate) const NO_RECORD_FIRST_READ: Duration = Duration::from_secs(4);
 
 /// How often a managed scanner reads a peer without a radio record again once
 /// a read found its endpoint at that address (a Windows PC while it scans, a
@@ -609,15 +617,17 @@ pub(crate) struct TrackedPeer {
     has_been_reported: bool,
     kind: ReadKind,
     read_done: bool,
+    /// The peer's endpoint was heard at a newer address (`supersede`).
+    superseded: bool,
 }
 
 impl TrackedPeer {
-    /// A peer without a radio record. Read after [`SCAN_RESPONSE_GRACE`].
+    /// A peer without a radio record. Read after [`NO_RECORD_FIRST_READ`].
     pub(crate) fn managed(peer: DiscoveredPeer) -> Self {
         Self::new(
             peer,
             ReadKind::Unnamed,
-            Instant::now() + SCAN_RESPONSE_GRACE,
+            Instant::now() + NO_RECORD_FIRST_READ,
         )
     }
     /// A peer without a radio record whose address a read already matched to
@@ -657,6 +667,26 @@ impl TrackedPeer {
             has_been_reported: false,
             kind,
             read_done: false,
+            superseded: false,
+        }
+    }
+    /// The peer's endpoint was heard at a newer address: an Android phone
+    /// takes a new address each time it changes its advertisement. This one
+    /// is not read again, and its read in flight counts neither as a failure
+    /// nor as a result.
+    pub(crate) fn supersede(&mut self) {
+        self.superseded = true;
+        self.read_done = true;
+        self.has_been_reported = true;
+    }
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded
+    }
+    /// The endpoint tag of a completion read that has not finished.
+    pub(crate) fn pending_completion_tag(&self) -> Option<[u8; 4]> {
+        match self.kind {
+            ReadKind::Completion(key) if !self.read_done => Some(key.tag),
+            _ => None,
         }
     }
     /// The key of a header or completion read.
@@ -673,9 +703,12 @@ impl TrackedPeer {
         matches!(self.kind, ReadKind::Completion(_))
     }
     pub(crate) fn update_radio(&mut self, peer: DiscoveredPeer) {
-        if self.peer.manufacturer_data != peer.manufacturer_data
-            || self.peer.service_data != peer.service_data
-            || self.peer.name != peer.name
+        // Before the first read, a change (the scan response adding the
+        // name) keeps the first read's time (`NO_RECORD_FIRST_READ`).
+        if self.has_been_reported
+            && (self.peer.manufacturer_data != peer.manufacturer_data
+                || self.peer.service_data != peer.service_data
+                || self.peer.name != peer.name)
         {
             self.next_read_at = Instant::now();
         }

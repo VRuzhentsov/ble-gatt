@@ -80,12 +80,15 @@ Managed discovery reads the radio records first (ADR-0012 §2):
   and hash follows, and the peer is reported again with it. The completion read
   never delays the first report, waits while a dial or read holds the address,
   and a `request` to that address cancels it: that request gets `AdapterBusy`
-  once, and a retry gets the address. Its failures are not reported.
+  once, and a retry gets the address. Its failures are not reported. A first
+  sighting of the same endpoint at another address (an Android phone that
+  changed its advertisement) stops the completion read of the old address.
 - An **advertisement header** whose value was read before is answered from the
   cache, for a fresh sighting (one with a signal strength). Otherwise one read.
   The peer is read again only when its hash changes.
-- **No record** (a Windows or Linux peer, an old build): a read after a 300 ms
-  grace for the scan response. Later sightings of that address report the value
+- **No record** (a Windows or Linux peer, an old build): a read 4 s after the
+  first sighting, so the scan response arrives and the peer's own read of this
+  device goes first. Later sightings of that address report the value
   read, and it is read again after 30 s or when its radio fields change.
 
 A completion read has a 6 s deadline; header and no-record reads keep 10 s.
