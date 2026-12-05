@@ -192,6 +192,10 @@ It changes when any advertised field changes. A cache key, not a security check.
 The first four bytes of an endpoint identifier, as the advertisement header
 carries them.
 
+### Discovery scope
+One managed discovery receiver and the metadata probes admitted for its lifetime.
+Graceful stop ends admission and awaits its owned work; Drop cancels pending work.
+
 ### Completion read
 The one read a scanner makes when a peer's radio records do not carry the
 complete advertised value (ADR-0012 §2).

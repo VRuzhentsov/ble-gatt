@@ -2274,7 +2274,7 @@ async fn dropping_advertising_link_unpublishes_its_mock_service() {
     );
 }
 
-type Discovery = crate::BoxStream<crate::Result<(EndpointId, crate::DiscoveredPeer)>>;
+type Discovery = super::peer_link::Discovery;
 
 async fn next_item(
     discovery: &mut Discovery,

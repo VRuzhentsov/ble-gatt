@@ -58,8 +58,13 @@ for radio-free tests. The function is a usage example, not an executed device te
 ### Discovery and incoming requests
 
 - `set_advertising(true).await` starts managed serving and publishes endpoint metadata.
-- `discover().await` returns a stream of `Result<(EndpointId, DiscoveredPeer)>`.
-  Drop the stream to stop discovery. Only one managed discovery stream can be active.
+- `discover().await` returns `Discovery`, a stream of `Result<(EndpointId, DiscoveredPeer)>`.
+  Only one managed discovery scope can be active per `PeerLink`.
+  Drop cancels that scope's pending probes; it is not a completion barrier.
+- `discovery.stop().await` consumes the scope. The worker stops new sightings and metadata admission,
+  then awaits admitted probes and their generation-matched acquired native cleanup.
+  Await success before requesting a connection. Do not drop the stop future while draining.
+  Other raw scan users, advertising, incoming acceptance and established channels remain independent.
 - `request(&peer).await` returns outgoing initiation information, not an established channel.
 - `incoming()` returns the bounded `ConnectionRequest` stream. Claim it once,
   before serving; another call returns `AdapterBusy`.
@@ -89,6 +94,23 @@ Managed discovery reads the radio records first (ADR-0012 §2):
   read, and it is read again after 30 s or when its radio fields change.
 
 A completion read has a 6 s deadline; header and no-record reads keep 10 s.
+
+`Discovery::stop` is the graceful alternative to cancellation. Its worker command
+linearizes admission stop; work admitted before that command retains its normal deadline.
+It does not retry failed probes or start queued candidate reads. Results need not
+be consumed while draining. Probe or acquired-cleanup errors fail the stop; a
+successful dispatch alone does not finish it. Dropping the stop future retains
+normal receiver-drop cancellation, and owner shutdown still cancels all work.
+This worker already permits only one managed discovery scope. It refuses a replacement
+scope until the bounded drain completes. This is not a global radio-admission gate;
+raw scan users and other owners are not stopped.
+
+Success covers the owned `GattConnection::disconnect` result, not universal physical teardown.
+The scan stream's Drop has no asynchronous completion port. Linux's existing next-connect
+barrier settles idle discovery; concurrent scan users keep their shared discovery.
+An abandoned or timed-out native connect can have separately guarded cleanup or
+quarantine. These ports cannot certify its completion; a probe error is not success.
+No global stop, server close or other-peer disconnect substitutes for this scoped wait.
 
 The cache lives as long as the `PeerLink`: 64 values, 5 min unseen at most,
 across scans and address rotation. A failed read waits 1 s, doubling to 5 min;

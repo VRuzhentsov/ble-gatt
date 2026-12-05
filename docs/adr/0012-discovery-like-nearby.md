@@ -133,6 +133,18 @@ of a peer not yet reported is reported. Refused initial probes report `QueueFull
 for capacity or `AdapterBusy` for an address reservation. Finite scans finish
 admitted initial and completion reads and close.
 
+**Scoped discovery stop.** `discover()` returns an owned `Discovery` stream.
+Its consuming `stop().await` ends admission in the existing worker and awaits
+admitted reads plus their generation-matched acquired cleanup. This is the
+caller-controlled equivalent of finishing an admitted finite scan, without
+admitting queued candidates. The scope stays alive while stopping, so receiver
+closure does not cancel its probes. Callers await success before `request`.
+Normal Drop cancellation and request-triggered completion-read preemption remain
+unchanged; choosing graceful stop trades fast dial preemption for probe preservation.
+Other scan users, serving and established communication remain independent.
+Errors do not prove native quarantine or physical teardown completion. Scan Drop
+has no asynchronous completion port; existing native connect barriers still apply.
+
 Scanners match on the UUID list or service data under the service UUID.
 Unknown record versions fall back to the read; the readable value itself stays
 fail-closed. Old builds do not understand the records (accepted: both PRs ship

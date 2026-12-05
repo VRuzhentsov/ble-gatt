@@ -2,6 +2,8 @@
 //! `PeerLink` handle (layer: Use Cases; see `docs/architecture.md`).
 
 mod acquired_cleanup;
+#[cfg(test)]
+mod discovery_lifetime_tests;
 mod handle;
 mod managed_codec;
 mod managed_driver;
