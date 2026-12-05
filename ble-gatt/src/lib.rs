@@ -25,8 +25,8 @@ pub use entities::{error, models};
 pub use profile::{advertisement, datagram};
 
 pub use connection::peer_link::{
-    ConnectionRequest, EndpointId, MaxLinks, PeerChannel, PeerChannelCloseReason, PeerLink,
-    PeerLinkConfig,
+    ConnectionRequest, Discovery, EndpointId, MaxLinks, PeerChannel, PeerChannelCloseReason,
+    PeerLink, PeerLinkConfig,
 };
 pub use connection::Connection;
 pub use entities::error::{AttemptError, BleError, Result};

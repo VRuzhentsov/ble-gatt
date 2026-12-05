@@ -46,10 +46,7 @@ enum Operation {
     Withdrawn(Result<()>, BleError, Option<Reply<()>>),
     Metadata(Result<()>, Reply<()>, u64),
     Recovered(Result<()>, u64),
-    Discovery(
-        Result<BoxStream<Result<DiscoveredPeer>>>,
-        Reply<BoxStream<Result<(EndpointId, DiscoveredPeer)>>>,
-    ),
+    Discovery(Result<BoxStream<Result<DiscoveredPeer>>>, Reply<Discovery>),
     /// A metadata read finished: the scan generation, the address, the key
     /// the read was scheduled for, and the endpoint, the complete peer and
     /// the hash of the readable value read.
@@ -73,7 +70,8 @@ pub(super) enum Command {
     },
     Advertising(bool, Reply<()>),
     UpdateAdvertisement(crate::advertisement::GattAdvertisement, Reply<()>),
-    Discover(Reply<BoxStream<Result<(EndpointId, DiscoveredPeer)>>>),
+    Discover(Reply<Discovery>),
+    StopDiscovery(u64, Reply<()>),
     Accept(u64, Reply<PeerChannel>),
     Reject(u64, Reply<()>),
     Disconnect(EndpointId, Reply<()>),
@@ -193,6 +191,9 @@ pub(super) struct Worker {
     published: HashMap<EndpointId, MetadataKey>,
     acquired: HashMap<PeerAddress, u64>,
     cleanup_failure: Option<BleError>,
+    discovery_cleanups: HashMap<(PeerAddress, u64), u64>,
+    discovery_failure: Option<BleError>,
+    discovery_generation: u64,
     next_generation: u64,
 }
 impl Worker {
@@ -233,6 +234,9 @@ impl Worker {
             published: HashMap::new(),
             acquired: HashMap::new(),
             cleanup_failure: None,
+            discovery_cleanups: HashMap::new(),
+            discovery_failure: None,
+            discovery_generation: 0,
             next_generation: 0,
         }
     }
@@ -254,7 +258,6 @@ impl Worker {
         let mut scan_held: Option<Result<(EndpointId, DiscoveredPeer)>> = None;
         let mut tracked_metadata = HashMap::<PeerAddress, TrackedPeer>::new();
         let mut scan_exhausted = false;
-        let mut scan_generation = 0u64;
         let mut advertising_pending = false;
         let mut metadata_uncertain = false;
         let mut metadata_fenced = false;
@@ -276,8 +279,19 @@ impl Worker {
             }));
         let mut discovery_pending = false;
         let mut close_reply = None;
+        let mut discovery_stop: Option<(u64, Reply<()>)> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         loop {
+            if discovery_stop.as_ref().is_some_and(|(generation, _)| {
+                !self.probing.values().any(|scope| scope == generation)
+                    && !self
+                        .discovery_cleanups
+                        .values()
+                        .any(|scope| scope == generation)
+            }) {
+                let (_, reply) = discovery_stop.take().expect("completed discovery stop");
+                let _ = reply.send(self.discovery_failure.take().map_or(Ok(()), Err));
+            }
             if recovery_needed
                 && radio_available
                 && desired_visible
@@ -372,14 +386,23 @@ impl Worker {
                                 let result = result.map(|stream| {
                                     let (output, receiver) = mpsc::channel(32);
                                     scan = Some((stream, output));
-                                    Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver)) as BoxStream<_>
+                                    Discovery {
+                                        stream: Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+                                        generation: self.discovery_generation,
+                                        commands: self.commands.clone(),
+                                    }
                                 });
                                 let _ = reply.send(result);
                             }
                             Operation::Probe(generation, peer, key, output, result) => {
-                                if self.probing.get(&peer) == Some(&generation) { self.probing.remove(&peer); }
-                                self.completion_reads.remove(&peer);
-                                let tracked = (generation == scan_generation).then_some(&mut tracked_metadata);
+                                if self.probing.get(&peer) == Some(&generation) {
+                                    self.probing.remove(&peer);
+                                    self.completion_reads.remove(&peer);
+                                }
+                                if generation == self.discovery_generation {
+                                    if let Err(error) = &result { self.discovery_failure = Some(error.copy_error()); }
+                                }
+                                let tracked = (generation == self.discovery_generation).then_some(&mut tracked_metadata);
                                 if let Some(item) = self.probe_finished(tracked, &peer, key, result) { let _ = output.try_send(item); }
                             }
                             Operation::Retired(targets, result) => {
@@ -392,8 +415,8 @@ impl Worker {
                     let now = tokio::time::Instant::now();
                     if let Some((_, output)) = &scan {
                         let output = output.clone();
-                        self.read_due_metadata(&driver, &output, &mut tracked_metadata, scan_exhausted, scan_generation, now);
-                        if scan_exhausted && !tracked_metadata.values().any(TrackedPeer::managed_initial) && !self.probing.values().any(|generation| *generation == scan_generation) { scan = None; }
+                        self.read_due_metadata(&driver, &output, &mut tracked_metadata, scan_exhausted, now);
+                        if scan_exhausted && !tracked_metadata.values().any(TrackedPeer::managed_initial) && !self.probing.values().any(|generation| *generation == self.discovery_generation) { scan = None; }
                     }
                     self.expire_attempts(now);
                 }
@@ -492,14 +515,27 @@ impl Worker {
                         }
                         Command::Retire(generation, reply) => self.retire(vec![generation], AttemptError::Released, Some(reply)),
                         Command::DisconnectGeneration(generation, reply) => self.retire(vec![generation], AttemptError::Disconnected, Some(reply)),
+                        Command::StopDiscovery(generation, reply) => {
+                            if generation != self.discovery_generation {
+                                let _ = reply.send(Err(BleError::AdapterBusy("discovery scope was replaced".into())));
+                            } else {
+                                // This worker command is the admission linearization point.
+                                // Retain probe outputs; closing them would cancel admitted work.
+                                scan = None;
+                                scan_held = None;
+                                tracked_metadata.clear();
+                                discovery_stop = Some((generation, reply));
+                            }
+                        }
                         Command::Discover(reply) => {
-                            if discovery_pending || !self.operation_capacity() || scan.as_ref().is_some_and(|(_, output)| !output.is_closed()) {
+                            if discovery_stop.is_some() || discovery_pending || !self.operation_capacity() || scan.as_ref().is_some_and(|(_, output)| !output.is_closed()) {
                                 let _ = reply.send(Err(BleError::AdapterBusy("managed discovery already active or operation limit reached".into())));
                             } else {
                                 scan = None;
                                 scan_held = None;
-                                scan_generation += 1;
+                                self.discovery_generation += 1;
                                 tracked_metadata.clear();
+                                self.discovery_failure = None;
                                 scan_exhausted = false;
                                 discovery_pending = true;
                                 self.discover(driver.clone(), reply);
@@ -623,11 +659,7 @@ impl Worker {
         });
     }
     /// Start a native scan for the managed service.
-    fn discover(
-        &mut self,
-        driver: Arc<dyn Driver>,
-        reply: Reply<BoxStream<Result<(EndpointId, DiscoveredPeer)>>>,
-    ) {
+    fn discover(&mut self, driver: Arc<dyn Driver>, reply: Reply<Discovery>) {
         let service = self.config.datagram.service;
         let shutdown = self.shutdown.clone();
         self.operations.spawn(async move {
@@ -704,7 +736,6 @@ impl Worker {
         output: &DiscoveryOutput,
         tracked_metadata: &mut HashMap<PeerAddress, TrackedPeer>,
         scan_exhausted: bool,
-        scan_generation: u64,
         now: tokio::time::Instant,
     ) {
         let due: Vec<_> = tracked_metadata
@@ -731,7 +762,7 @@ impl Worker {
                 peer,
                 entry.key(),
                 output.clone(),
-                scan_generation,
+                self.discovery_generation,
                 completion,
             ) {
                 Ok(()) => entry.managed_scheduled(),
@@ -775,7 +806,8 @@ impl Worker {
                 | Command::Reject(_, reply)
                 | Command::Disconnect(_, reply)
                 | Command::DisconnectGeneration(_, reply)
-                | Command::Retire(_, reply) => {
+                | Command::Retire(_, reply)
+                | Command::StopDiscovery(_, reply) => {
                     let _ = reply.send(Err(error.copy_error()));
                 }
                 Command::Request { reply, .. } => {
@@ -1098,14 +1130,6 @@ impl Worker {
         let now = tokio::time::Instant::now();
         let current = tracked.is_some();
         let entry = tracked.and_then(|tracked| tracked.get_mut(address));
-        // A record names its endpoint (a tag, or the whole endpoint): a read
-        // answering for another one is a failure, not a value to remember.
-        let result = result.and_then(|(endpoint, peer, hash)| match key {
-            Some(key) if key.tag != endpoint.tag() => Err(PeerLink::protocol_error(
-                "the readable endpoint does not match the advertised one",
-            )),
-            _ => Ok((endpoint, peer, hash)),
-        });
         match &result {
             Ok((endpoint, peer, hash)) => {
                 let value = (*endpoint, Self::fields(peer));
@@ -1180,6 +1204,8 @@ impl Worker {
         }
         let cleanup_generation = self.generation();
         let cleanup = self.reserve_cleanup(peer.address.clone(), cleanup_generation);
+        self.discovery_cleanups
+            .insert((peer.address.clone(), cleanup_generation), generation);
         let service = self.config.datagram.service;
         let driver = Arc::new(ManagedDriver {
             inner: driver,
@@ -1217,6 +1243,14 @@ impl Worker {
                 let hash = RadioRecord::metadata_hash(&metadata.encode());
                 ManagedMetadata::complete_peer(metadata, service, peer)
                     .map(|(endpoint, peer)| (endpoint, peer, hash))
+            });
+            // A record names its endpoint (a tag, or the whole endpoint): a read
+            // answering for another one is a failure, not a value to remember.
+            let result = result.and_then(|(endpoint, peer, hash)| match key {
+                Some(key) if key.tag != endpoint.tag() => Err(PeerLink::protocol_error(
+                    "the readable endpoint does not match the advertised one",
+                )),
+                _ => Ok((endpoint, peer, hash)),
             });
             Operation::Probe(generation, address, key, output, result)
         });
@@ -1278,6 +1312,13 @@ impl Worker {
         cleanup
     }
     fn cleaned(&mut self, peer: PeerAddress, generation: u64, result: Result<()>) {
+        if self.discovery_cleanups.remove(&(peer.clone(), generation))
+            == Some(self.discovery_generation)
+        {
+            if let Err(error) = &result {
+                self.discovery_failure = Some(error.copy_error());
+            }
+        }
         if self.acquired.get(&peer) != Some(&generation) {
             return;
         }

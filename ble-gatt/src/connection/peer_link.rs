@@ -186,7 +186,7 @@ impl PeerLink {
         self.submit(Command::Close(reply))?;
         receiver.await.map_err(|_| PeerLink::closed_error())?
     }
-    pub async fn discover(&self) -> Result<BoxStream<Result<(EndpointId, DiscoveredPeer)>>> {
+    pub async fn discover(&self) -> Result<Discovery> {
         let (reply, receiver) = oneshot::channel();
         self.submit(Command::Discover(reply))?;
         receiver.await.map_err(|_| PeerLink::closed_error())?
@@ -200,6 +200,37 @@ impl PeerLink {
                 }
                 mpsc::error::TrySendError::Closed(_) => PeerLink::closed_error(),
             })
+    }
+}
+
+/// One managed discovery scope. Drop cancels its work.
+pub struct Discovery {
+    pub(super) stream: BoxStream<Result<(EndpointId, DiscoveredPeer)>>,
+    pub(super) generation: u64,
+    pub(super) commands: mpsc::Sender<Command>,
+}
+impl Discovery {
+    /// Stop admission, then await this scope's probes and acquired native cleanup.
+    /// Keep this future alive: dropping it cancels this scope, like dropping the stream.
+    /// Success is not a physical radio teardown or abandoned-connect quarantine barrier.
+    pub async fn stop(self) -> Result<()> {
+        let (reply, receiver) = oneshot::channel();
+        self.commands
+            .send(Command::StopDiscovery(self.generation, reply))
+            .await
+            .map_err(|_| PeerLink::closed_error())?;
+        let result = receiver.await.map_err(|_| PeerLink::closed_error())?;
+        drop(self);
+        result
+    }
+}
+impl tokio_stream::Stream for Discovery {
+    type Item = Result<(EndpointId, DiscoveredPeer)>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.stream.as_mut().poll_next(cx)
     }
 }
 

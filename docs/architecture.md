@@ -140,6 +140,12 @@ The refactor replaces the existing worker's tracking/ranking contract. It does
 not add a second manager. The unused crate-private `link_state` implementation
 is retired; historical ADR-0005 remains unchanged.
 
+`Discovery` owns one managed receiver and its scope identity. Its consuming `stop`
+asks the existing Worker to end admission and await that scope's admitted probes
+and generation-matched acquired cleanup. It adds no coordinator or driver policy.
+Drop remains cancellation. Scan Drop and abandoned-connect native cleanup have no
+shared awaitable completion port; software drain does not certify physical teardown.
+
 Managed discovery completes missing metadata through bounded GATT reads and
 reuses the existing metadata tracker for continuous refresh. Owned sessions do
 not open parallel probes; their readable-only refresh remains an acceptance gap.
